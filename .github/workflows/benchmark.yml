@@ -136,6 +136,17 @@ jobs:
           (cd new && wp-env run tests-cli curl https://raw.githubusercontent.com/WordPress/theme-test-data/b9752e0533a5acbb876951a8cbb5bcc69a56474c/themeunittestdata.wordpress.xml -- --output /tmp/themeunittestdata.wordpress.xml)
           (cd new && wp-env run tests-cli wp import /tmp/themeunittestdata.wordpress.xml -- --authors=create)
 
+      # Two test data posts embed a 30 MB video. Block themes such as Twenty
+      # Twenty-Five show full post content on the home page, so every page load
+      # downloads it. Under the "broadband" throttling that takes about 20
+      # seconds, and the Web Vitals benchmark waits for it on each of its 200
+      # page loads. Deleting the posts from both sites keeps the comparison fair.
+      # See https://github.com/swissspidy/compare-wp-performance/issues/213.
+      - name: Remove posts with large media
+        run: |
+          (cd old && wp-env run tests-cli sh -c 'wp post delete $(wp post list --post_name__in=block-cover,block-category-common --format=ids) --force')
+          (cd new && wp-env run tests-cli sh -c 'wp post delete $(wp post list --post_name__in=block-cover,block-category-common --format=ids) --force')
+
       - name: Post Debugging Info
         run: |
           echo "Old version – Theme info"
