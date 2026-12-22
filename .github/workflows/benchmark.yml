@@ -3,15 +3,20 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
+      title:
+        description: "A title for this comparison run"
+        type: string
+        default: ""
+        required: false
       old:
-        description: "Old version to compare (e.g. '6.5', 'latest', 'beta', 'nightly', or ZIP URL)"
+        description: "Old version to compare (e.g. '7.1', 'latest', 'beta', 'trunk', 'nightly', or ZIP URL)"
         type: string
         default: "latest"
         required: true
       new:
-        description: "New version to compare (e.g. '6.5', 'latest', 'beta', 'nightly', or ZIP URL)"
+        description: "New version to compare (e.g. '7.1', 'latest', 'beta', 'trunk', 'nightly', or ZIP URL)"
         type: string
-        default: "nightly"
+        default: "trunk"
         required: true
       theme:
         description: "Theme to test"
@@ -20,6 +25,7 @@ on:
         - twentytwentyone
         - twentytwentythree
         - twentytwentyfour
+        - twentytwentyfive
         default: "twentytwentyone"
         required: true
       locale:
@@ -28,22 +34,31 @@ on:
         default: 'en_US'
         required: false
 
+# `actions/ai-inference` v3 dropped the GitHub Models provider - which is being
+# sunset anyway - in favour of running the Copilot CLI, so `models: read` no
+# longer pays for anything. `copilot-requests: write` is what meters the
+# inference request now, and it is what lets the CLI authenticate as the
+# workflow instead of needing a personal access token in a secret.
+permissions:
+  contents: read
+  copilot-requests: write
+
 jobs:
   benchmarks:
     name: "Benchmarks"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           repository: GoogleChromeLabs/wpp-research
           path: wpp-research
 
       - name: Setup Node
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
           node-version-file: ".nvmrc"
           cache: npm
@@ -53,119 +68,239 @@ jobs:
 
       - name: Install wpp-research dependencies
         working-directory: wpp-research
-        run: npm ci
-
-      - name: Run tests
+        # Puppeteer's postinstall downloads Chrome, but npm hides any failure
+        # there. Installing Chrome again here is a no-op when it worked, and
+        # fails this step loudly when the cached browser is broken.
         run: |
-          OLD_ARGS=()
-          OLD_ARGS+=("--mount=./wp-content/mu-plugins:/wordpress/wp-content/mu-plugins")
-          OLD_ARGS+=(--blueprint=./blueprint-old.json)
+          npm ci
+          npx puppeteer browsers install chrome
 
-          cp blueprint.json blueprint-shared.json
+      # See https://issues.chromium.org/issues/373753919
+      # and https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+      - name: Disable AppArmor
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
 
-          jq --argjson step "{ \"step\": \"installTheme\", \"themeZipFile\": { \"resource\": \"wordpress.org/themes\", \"slug\": \"$THEME\" }, \"options\": { \"activate\": true, \"importStarterContent\": false } }" '.steps += [$step]' blueprint-shared.json > blueprint-tmp.json
-          mv blueprint-tmp.json blueprint-shared.json
+      # `blueprint.json` imports the theme test data and removes the two posts
+      # (`block-cover` and `block-category-common`) that embed a 30 MB video
+      # (see https://github.com/swissspidy/compare-wp-performance/issues/213).
+      # Set `preferredVersions` in each generated Blueprint as well as passing
+      # `--wp`/`--php`: `@wp-playground/cli` wraps local `.json` Blueprints in
+      # a BlueprintBundle and ignores `--wp`/`--php` when booting from one.
+      - name: Prepare Blueprints
+        run: |
+          jq --arg theme "$THEME" \
+            '.steps += [{ step: "installTheme", themeData: { resource: "wordpress.org/themes", slug: $theme }, options: { activate: true, importStarterContent: false } }]' \
+            blueprint.json > blueprint-shared.json
 
-          if [[ $WP_LOCALE != 'en_US' ]]; then
-            jq --argjson step "{ \"step\": \"setSiteLanguage\", \"language\": \"$WP_LOCALE\" }" '.steps += [$step]' blueprint-shared.json > blueprint-tmp.json
+          if [[ "$WP_LOCALE" != "en_US" ]]; then
+            jq --arg locale "$WP_LOCALE" \
+              '.steps += [{ step: "setSiteLanguage", language: $locale }]' \
+              blueprint-shared.json > blueprint-tmp.json
             mv blueprint-tmp.json blueprint-shared.json
-          fi;
-
-          echo "::group::Prepare blueprint for old version"
-
-          echo "Old version: $OLD_VERSION"
-
-          cp blueprint-shared.json blueprint-old.json
-
-          if [[ $OLD_VERSION != 'latest' ]]; then
-            if [[ "$OLD_VERSION" == *".zip"* ]]; then
-              jq --argjson step "{ \"step\": \"importWordPressFiles\", \"wordPressFilesZip\": { \"resource\": \"url\", \"url\": \"$OLD_VERSION\" } }" '.steps += [$step]' blueprint-old.json > blueprint-tmp.json
-              mv blueprint-tmp.json blueprint-old.json
-            else
-              OLD_ARGS+=(--wp=$OLD_VERSION)
-            fi
           fi
 
-          echo "Final blueprint:"
-          cat ./blueprint-old.json | jq '.'
+          jq --arg wp "$OLD_VERSION" --arg php "8.3" \
+            '.preferredVersions = { php: $php, wp: $wp }' \
+            blueprint-shared.json > blueprint-old.json
 
+          jq --arg wp "$NEW_VERSION" --arg php "8.3" \
+            '.preferredVersions = { php: $php, wp: $wp }' \
+            blueprint-shared.json > blueprint-new.json
+
+          echo "::group::Final blueprint (old)"
+          jq '.' blueprint-old.json
           echo "::endgroup::"
 
-          echo "::group::Start Playground server"
-
-          ./node_modules/@wp-playground/cli/wp-playground.js server "${OLD_ARGS[@]}" &
-
-          bash -c 'echo -n "Waiting port 9400 .."; for _ in `seq 1 400`; do echo -n .; sleep 0.25; curl --fail -LI http://localhost:9400 -o /dev/null -w '%{http_code}\n' -s > /dev/null && echo " Open." && exit ; done; echo " Timeout!" >&2; exit 1'
-
-          # The port being open does not mean the blueprint has already finished. Wait a little bit longer.
-          sleep 15
-
-          echo "::endgroup::"
-
-          echo "::group::Run tests for old version"
-
-          npm run --prefix wpp-research research --silent -- benchmark-web-vitals -u http://localhost:9400/ -n 100 -p -v -o csv > before_cwv.csv
-          npm run --prefix wpp-research research --silent -- benchmark-server-timing -u http://localhost:9400/ -n 100 -p -v -o csv > before_st.csv
-
-          # Stop Playground server again
-          npx --yes kill-port 9400
-
-          echo "::endgroup::"
-
-          NEW_ARGS=()
-          NEW_ARGS+=("--mount=./wp-content/mu-plugins:/wordpress/wp-content/mu-plugins")
-          NEW_ARGS+=(--blueprint=./blueprint-new.json)
-
-          echo "::group::Prepare blueprint for new version"
-
-          echo "New version: $NEW_VERSION"
-
-          cp blueprint-shared.json blueprint-new.json
-
-          if [[ "$NEW_VERSION" == *".zip"* ]]; then
-            jq --argjson step "{ \"step\": \"importWordPressFiles\", \"wordPressFilesZip\": { \"resource\": \"url\", \"url\": \"$NEW_VERSION\" } }" '.steps += [$step]' blueprint-new.json > tee blueprint-tmp.json
-            mv blueprint-tmp.json blueprint-new.json
-          else
-             NEW_ARGS+=(--wp=$NEW_VERSION)
-          fi
-
-          echo "Final blueprint:"
-          cat ./blueprint-new.json | jq '.'
-
-          echo "::endgroup::"
-
-          echo "::group::Start Playground server"
-
-          ./node_modules/@wp-playground/cli/wp-playground.js server "${NEW_ARGS[@]}" &
-
-          bash -c 'echo -n "Waiting port 9400 .."; for _ in `seq 1 400`; do echo -n .; sleep 0.25; curl --fail -LI http://localhost:9400 -o /dev/null -w '%{http_code}\n' -s > /dev/null && echo " Open." && exit ; done; echo " Timeout!" >&2; exit 1'
-
-          # The port being open does not mean the blueprint has already finished. Wait a little bit longer.
-          sleep 15
-
-          echo "::endgroup::"
-
-          echo "::group::Run tests for new version"
-
-          npm run --prefix wpp-research research --silent -- benchmark-web-vitals -u http://localhost:9400/ -n 100 -p -v -o csv > after_cwv.csv
-          npm run --prefix wpp-research research --silent -- benchmark-server-timing -u http://localhost:9400/ -n 100 -p -v -o csv > after_st.csv
-
-          echo "::endgroup::"
-
-          # Stop Playground server again
-          npx --yes kill-port 9400
-
-          echo "::group::Summarizing results"
-
-          node ./scripts/results.js "Server-Timing ($THEME)" before_cwv.csv after_cwv.csv > summary.md
-          cat summary.md >> $GITHUB_STEP_SUMMARY
-
-          node ./scripts/results.js "Web Vitals ($THEME)" before_st.csv after_st.csv > summary.md
-          cat summary.md >> $GITHUB_STEP_SUMMARY
-
+          echo "::group::Final blueprint (new)"
+          jq '.' blueprint-new.json
           echo "::endgroup::"
         env:
-          OLD_VERSION: ${{ inputs.old == 'trunk' && 'master' || inputs.old }}
-          NEW_VERSION: ${{ inputs.new == 'trunk' && 'master' || inputs.new }}
+          OLD_VERSION: ${{ inputs.old }}
+          NEW_VERSION: ${{ inputs.new }}
           THEME: ${{ inputs.theme }}
           WP_LOCALE: ${{ inputs.locale }}
+
+      - name: Run benchmarks
+        run: |
+          SERVER_PID=""
+          LOG_FILE=""
+
+          stop_server() {
+            if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -TERM "$SERVER_PID"
+              wait "$SERVER_PID" || true
+            fi
+            SERVER_PID=""
+            if [[ -n "$LOG_FILE" ]]; then
+              rm -f "$LOG_FILE"
+              LOG_FILE=""
+            fi
+          }
+          trap stop_server EXIT
+
+          run_benchmark() {
+            local label="$1"
+            local wp_version="$2"
+            local blueprint="$3"
+            local prefix="$4"
+            local url="http://127.0.0.1:9400/"
+
+            echo "::group::Start Playground server ($label: $wp_version)"
+            LOG_FILE="$(mktemp)"
+
+            # Playground CLI defaults WP_DEBUG and WP_DEBUG_LOG to true at boot,
+            # so disable them explicitly alongside the Blueprint constants.
+            ./node_modules/.bin/wp-playground-cli server \
+              --port=9400 \
+              --php=8.3 \
+              --wp="$wp_version" \
+              --define-bool WP_DEBUG false \
+              --define-bool WP_DEBUG_LOG false \
+              --mount=./wp-content/mu-plugins:/wordpress/wp-content/mu-plugins \
+              --blueprint="$blueprint" \
+              > "$LOG_FILE" 2>&1 &
+            SERVER_PID=$!
+
+            # Wait for the ready line rather than polling the port: Playground
+            # starts serving HTTP before Blueprint execution finishes.
+            local ready=false
+            for _ in $(seq 1 360); do
+              if grep -q "WordPress is running on" "$LOG_FILE"; then
+                ready=true
+                break
+              fi
+              if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+                cat "$LOG_FILE"
+                echo "Playground server exited before becoming ready." >&2
+                exit 1
+              fi
+              sleep 0.5
+            done
+
+            cat "$LOG_FILE"
+            if [[ "$ready" != "true" ]]; then
+              echo "Timed out waiting for Playground server to become ready." >&2
+              exit 1
+            fi
+
+            # Consume Playground CLI's one-time initial 302 redirect and verify
+            # the site responds with 200 and expected version/Server-Timing.
+            curl --fail -sSL -o /dev/null "$url"
+            local headers_file
+            headers_file="$(mktemp)"
+            curl --fail -sS -D "$headers_file" "$url" | grep -oE '<meta name="generator" content="[^"]*"' || true
+            grep -iE '^(HTTP/|server-timing:)' "$headers_file" || true
+            rm -f "$headers_file"
+            echo "::endgroup::"
+
+            echo "::group::Run benchmarks ($label: $wp_version)"
+            (cd wpp-research && npm run research --silent -- benchmark-web-vitals -u "$url" -n 100 -c "broadband" -w 1280x720 -p -v -o csv) > "${prefix}_cwv.csv"
+            (cd wpp-research && npm run research --silent -- benchmark-server-timing -u "$url" -n 100 -p -v -o csv) > "${prefix}_st.csv"
+            echo "::endgroup::"
+
+            stop_server
+          }
+
+          run_benchmark "old" "$OLD_VERSION" "./blueprint-old.json" "before"
+          run_benchmark "new" "$NEW_VERSION" "./blueprint-new.json" "after"
+        env:
+          OLD_VERSION: ${{ inputs.old }}
+          NEW_VERSION: ${{ inputs.new }}
+
+      - name: Summarize Web Vitals
+        id: web-vitals
+        run: |
+          node ./scripts/results.js "Web Vitals $TITLE (Theme: $THEME | Old version: $OLD_VERSION | New Version: $NEW_VERSION)" before_cwv.csv after_cwv.csv > summary.md
+          SUMMARY=$(cat summary.md)
+          echo "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'SUMMARY<<EOF'
+            echo "$SUMMARY"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+        env:
+          THEME: ${{ inputs.theme }}
+          OLD_VERSION: ${{ inputs.old }}
+          NEW_VERSION: ${{ inputs.new }}
+          TITLE: ${{ inputs.title }}
+
+      - name: Summarize Server-Timing
+        id: server-timing
+        run: |
+          node ./scripts/results.js "Server timing: $TITLE (Theme: $THEME | Old version: $OLD_VERSION | New Version: $NEW_VERSION)" before_st.csv after_st.csv > summary.md
+          SUMMARY=$(cat summary.md)
+          echo "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'SUMMARY<<EOF'
+            echo "$SUMMARY"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+        env:
+          THEME: ${{ inputs.theme }}
+          OLD_VERSION: ${{ inputs.old }}
+          NEW_VERSION: ${{ inputs.new }}
+          TITLE: ${{ inputs.title }}
+
+      # The Copilot CLI is not preinstalled on GitHub-hosted runners, and
+      # `actions/ai-inference` v3 only shells out to it - it never installs it.
+      - name: Install Copilot CLI
+        run: npm install -g @github/copilot
+
+      # The summary is a nice-to-have on top of a benchmark run that takes the
+      # better part of an hour, so a flaky or unavailable model must not throw
+      # those results away. The step below reads `outcome`, not `response`.
+      - name: AI Summary for Non-Technical Users
+        id: ai-summary
+        continue-on-error: true
+        env:
+          # No PAT secret needed: the CLI authenticates as the workflow, and
+          # `copilot-requests: write` meters the request to the repository owner.
+          GITHUB_TOKEN: ${{ github.token }}
+        uses: actions/ai-inference@v3
+        with:
+          # `actions/ai-inference` defaults this to `gpt-4.1`, which Copilot no
+          # longer offers - the CLI rejects it outright and the step fails on
+          # every run. `auto` lets Copilot pick, so a model being retired
+          # cannot break this again.
+          model: auto
+          prompt: |
+            Please analyze the following WordPress performance benchmark results and provide a clear, easy-to-understand summary for non-technical users.
+
+            The benchmark compares two WordPress versions:
+            - Old version: ${{ inputs.old }}
+            - New version: ${{ inputs.new }}
+            - Theme: ${{ inputs.theme }}
+
+            Here are the benchmark results:
+
+            Core Web Vitals:
+
+            ${{ steps.web-vitals.outputs.summary }}
+
+            Server Timing:
+
+            ${{ steps.server-timing.outputs.summary }}
+
+            Please explain:
+            1. Whether the new version is faster or slower than the old version
+            2. How significant the performance differences are
+            3. What this means for everyday WordPress users
+
+            Use simple language without technical jargon. If a metric shows improvement, clearly state that. If it shows regression, explain that too. Keep it concise.
+
+      - name: Add AI summary to step summary
+        if: steps.ai-summary.outcome == 'success' && steps.ai-summary.outputs.response != ''
+        env:
+          # Passed as an environment variable rather than interpolated into the
+          # script: this is model output, and `${{ }}` would paste it into the
+          # shell verbatim, where a backtick or `$(...)` in the response runs.
+          AI_SUMMARY: ${{ steps.ai-summary.outputs.response }}
+        run: |
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## 🤖 AI Summary for Non-Technical Users"
+            echo ""
+            echo "$AI_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY"

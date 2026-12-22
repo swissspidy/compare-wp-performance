@@ -2,7 +2,7 @@
 
 import { existsSync } from 'node:fs';
 import csv from 'csvtojson';
-import tablemark from 'tablemark';
+import { tablemark } from 'tablemark';
 import { stringify } from 'csv-stringify/sync';
 
 const args = process.argv.slice( 2 );
@@ -72,6 +72,26 @@ function formatAsCsv( results ) {
 	} );
 
 	return stringify( [ headings, ...rows ] );
+}
+
+/**
+ * Simplify the data into a summary table, showing only the p50 (mean) results.
+ *
+ * @param {Record<string,Record<string,string|number|boolean>>} results Test results.
+ *
+ * @return {Array<Record<string,string|number|boolean>>} Simplified test results.
+ */
+function simplifyData( results ) {
+	const simplified = [];
+	let result;
+	for ( let x = 0; x < results.length; x++ ) {
+		// Only include Metrics containing "(p50)".
+		result = results[ x ];
+		if ( result.Metric?.includes( '(p50)' ) ) {
+			simplified.push( result );
+		}
+	}
+	return simplified;
 }
 
 /**
@@ -147,6 +167,8 @@ if ( 'csv' === output ) {
 	console.log( formatAsCsv( comparison ) );
 } else {
 	console.log( `**${ title }**\n` );
+	console.log( `***Summary***\n` );
+	console.log( formatAsMarkdownTable( simplifyData( comparison ) ) );
+	console.log( `***Details***\n` );
 	console.log( formatAsMarkdownTable( comparison ) );
 }
-console.log();
