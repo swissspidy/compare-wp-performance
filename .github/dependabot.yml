@@ -1,13 +1,42 @@
 version: 2
 updates:
-    - package-ecosystem: github-actions
-      directory: '/'
-      schedule:
-          interval: weekly
-      open-pull-requests-limit: 10
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: monthly
+    # Let new releases settle before proposing them.
+    cooldown:
+      default-days: 7
+    groups:
+      # Workflows pin actions to major tags, so include all update types.
+      github-actions:
+        patterns:
+          - '*'
 
-    - package-ecosystem: npm
-      directory: '/'
-      schedule:
-          interval: weekly
-      open-pull-requests-limit: 10
+  - package-ecosystem: npm
+    directory: '/'
+    schedule:
+      interval: monthly
+    # Let new releases settle before proposing them; majors wait a little longer.
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    # A dependency lands in the first group that matches it.
+    groups:
+      # @wordpress/* packages release together and bump majors often; keep them
+      # grouped (majors included).
+      wp-packages:
+        patterns:
+          - '@wordpress/*'
+      # Batch remaining minor and patch updates; keep their majors separate.
+      npm-minor-patch:
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+      # Group security updates into a single PR as well.
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - '*'
