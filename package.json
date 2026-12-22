@@ -17,8 +17,9 @@
 		"@wordpress/scripts": "^38.0.1"
 	},
 	"dependencies": {
-		"csvtojson": "^2.0.14",
+		"@wp-playground/cli": "^3.1.66",
 		"csv-stringify": "^6.9.0",
+		"csvtojson": "^2.0.14",
 		"tablemark": "^4.1.0"
 	},
 	"scripts": {

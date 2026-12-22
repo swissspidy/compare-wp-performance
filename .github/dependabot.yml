@@ -14,10 +14,7 @@ updates:
           - '*'
 
   - package-ecosystem: npm
-    directories:
-      - '/'
-      - '/old'
-      - '/new'
+    directory: '/'
     schedule:
       interval: monthly
     # Let new releases settle before proposing them; majors wait a little longer.
@@ -26,9 +23,8 @@ updates:
       semver-major-days: 14
     # A dependency lands in the first group that matches it.
     groups:
-      # @wordpress/* packages release together and bump majors often; group them
-      # across all three directories (majors included) so /old and /new stay in
-      # sync in a single PR.
+      # @wordpress/* packages release together and bump majors often; keep them
+      # grouped (majors included).
       wp-packages:
         patterns:
           - '@wordpress/*'
